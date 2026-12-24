@@ -1,0 +1,24 @@
+[package]
+name = "pcb-core"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.90"
+license = "MIT"
+description = "Reads Gerber and Excellon files for PCB Layer Quick Look"
+publish = false
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+i_overlay = "9.4"
+i_triangle = "0.53"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "debuginfo"
+
+[profile.test]
+opt-level = 1
+overflow-checks = true
