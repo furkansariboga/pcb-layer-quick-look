@@ -118,6 +118,8 @@
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (BOOL)acceptsFirstResponder { return NO; }
 @end
+static const NSUInteger kMaxToolLines = 15;
+
 @implementation PLQViewerView {
     MTKView *_canvas;
     id<MTLCommandQueue> _queue;
@@ -131,6 +133,10 @@
     PLQDrawing *_drawing;
     PLQCamera *_camera;
     std::shared_ptr<std::atomic<bool>> _stop;
+    // What is loading, or was stopped before it was ready.
+    NSURL *_unfinished;
+    void (^_completion)(NSError *);
+    NSUInteger _toolLines;
 }
 
 @synthesize dark = _dark;
@@ -146,6 +152,7 @@
 
 - (void)setUp {
     _camera = plq_camera_new();
+    _toolLines = kMaxToolLines;
     NSAutoresizingMaskOptions fill = NSViewWidthSizable | NSViewHeightSizable;
 
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -273,12 +280,19 @@
 - (void)cancel {
     if (_stop) *_stop = true;
     _stop = nullptr;
+    [_spinner stopAnimation:nil];
+}
+
+- (void)resume {
+    if (_unfinished && !_stop) [self loadURL:_unfinished completion:_completion];
 }
 
 - (void)loadURL:(NSURL *)url completion:(void (^)(NSError *))completion {
     [self cancel];
     auto stop = std::make_shared<std::atomic<bool>>(false);
     _stop = stop;
+    _unfinished = url;
+    _completion = completion;
     _message.stringValue = _info.stringValue = _counts.stringValue = _note.stringValue = _toolList.stringValue = @"";
     _note.toolTip = nil;
     _drawing = nil;  // also keeps the bar away
@@ -299,6 +313,8 @@
             PLQViewerView *view = weakSelf;
             if (!view || *stop) return;
             [view->_spinner stopAnimation:nil];
+            view->_unfinished = nil;
+            view->_completion = nil;
             if (renderer) [view showDrawing:drawing renderer:renderer];
             else view->_message.stringValue = error.localizedDescription;
             if (completion) completion(error);
@@ -404,6 +420,7 @@
     _toolList.hidden = small || size.width < 420 || size.height < 300;
     // Texts and buttons cover nothing when everything is shown.
     [self layoutSubtreeIfNeeded];
+    [self fitToolList];
     double left = _toolList.hidden || _toolList.stringValue.length == 0 || size.width < 640 ? 0 : NSMaxX(_toolList.frame);
     double top = _info.hidden || !_drawing ? 0 : size.height - NSMinY(_note.stringValue.length ? _note.frame : _counts.frame);
     plq_camera_set_viewport(_camera, size.width, size.height, left, top, _bar.hidden ? 0 : NSMaxY(_bar.frame));
@@ -436,6 +453,17 @@
     [self followAppearance];
     [self updateLook];
 }
+// As many lines as there is room for above the bar.
+- (void)fitToolList {
+    if (_toolList.hidden || _drawing.tools.count == 0) return;
+    double line = _toolList.attributedStringValue.size.height / [_toolList.stringValue componentsSeparatedByString:@"\n"].count;
+    double room = NSMaxY(_toolList.frame) - NSMaxY(_bar.frame) - 6;
+    NSUInteger lines = MIN(kMaxToolLines, (NSUInteger)MAX(1, floor(room / line)));
+    if (lines == _toolLines) return;
+    _toolLines = lines;
+    [self updateToolList];
+    [self layoutSubtreeIfNeeded];
+}
 // Each tool with its color, size and holes.
 - (void)updateToolList {
     NSArray<NSValue *> *tools = _drawing.tools;
@@ -457,7 +485,7 @@
                       NSFontAttributeName : font, NSForegroundColorAttributeName : color, NSParagraphStyleAttributeName : columns
                   }]];
         };
-        NSUInteger most = 14;
+        NSUInteger most = _toolLines - 1;
         for (NSUInteger i = 0; i < tools.count; ++i) {
             if (i > 0) add(@"\n", NSColor.secondaryLabelColor);
             if (i == most && tools.count > most + 1) {

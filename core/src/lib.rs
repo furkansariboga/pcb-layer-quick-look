@@ -6,6 +6,7 @@
 
 mod aperture;
 pub mod camera;
+mod clock;
 mod excellon;
 #[allow(unsafe_code)]
 mod ffi;

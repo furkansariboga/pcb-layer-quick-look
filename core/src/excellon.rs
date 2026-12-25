@@ -1,13 +1,13 @@
 //! Reads Excellon drill files and the dialects of common programs.
 
+use crate::clock::Clock;
 use crate::gerber::parse_coordinate;
 use crate::layer::{Kind, TOOL_COLOR_COUNT};
-use crate::model::{Error, LoadOptions, Result, Tool};
+use crate::model::{LoadOptions, Result, Tool};
 use crate::notes::Notes;
 use crate::shape::{self, Point, Stream, Stroke};
 use std::collections::{BTreeSet, HashMap};
 use std::f64::consts::TAU;
-use std::time::Instant;
 
 const INCH: f64 = 25.4;
 const FARTHEST: f64 = 1e6;
@@ -36,6 +36,9 @@ struct Stated {
     unit: Option<f64>,
     digits: Option<(usize, usize)>,
     trailing_omitted: Option<bool>,
+    unit_of_tools: Option<f64>,
+    /// Tools with their diameter in millimeters, from comments.
+    tools: Vec<(u32, f64)>,
     function: Option<Kind>,
 }
 impl Stated {
@@ -81,6 +84,26 @@ impl Stated {
             } else if rest.contains("suppress trailing") {
                 self.trailing_omitted = Some(true);
             }
+        } else if let Some(rest) = lower.strip_prefix("format").and_then(|t| t.trim_start().strip_prefix(':')) {
+            // Format  : 3.3 / Absolute / MM / Leading
+            self.digits = rest.split('/').next().and_then(pair).or(self.digits);
+        } else if let Some((name, rest)) = lower.split_once("holesize") {
+            // T01 Holesize 1. = 12.000000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 241
+            let mut words = rest.split_whitespace();
+            let size = words.by_ref().skip_while(|w| *w != "=").nth(1).and_then(|w| w.parse::<f64>().ok());
+            let unit = words.find_map(|w| match w {
+                "mils" => Some(INCH / 1000.0),
+                "inch" | "inches" => Some(INCH),
+                "mm" | "millimeters" => Some(1.0),
+                _ => None,
+            });
+            let number = name.trim().strip_prefix('t').and_then(|n| n.parse().ok()).or_else(|| rest.trim().split(['.', ' ']).next()?.parse().ok());
+            if let (Some(number), Some(size), Some(unit)) = (number, size, unit) {
+                self.unit_of_tools = Some(if unit == 1.0 { 1.0 } else { INCH });
+                if self.tools.len() < 1000 {
+                    self.tools.push((number, size * unit));
+                }
+            }
         } else if let Some(rest) = text.strip_prefix("#@!") {
             let mut values = rest.trim().split(',').map(str::trim);
             // Comments were not changed to capital letters.
@@ -95,10 +118,13 @@ impl Stated {
     }
 }
 
+/// Real lines are shorter, except for comments.
+const LONGEST_LINE: usize = 2000;
+
 /// Lines without spaces at the ends. Only comments keep their small letters.
 fn lines(data: &[u8]) -> impl Iterator<Item = String> + '_ {
     data.split(|&c| c == b'\n' || c == b'\r').filter_map(|line| {
-        let line = String::from_utf8_lossy(line);
+        let line = String::from_utf8_lossy(&line[..line.len().min(LONGEST_LINE)]);
         let line = line.trim_matches(|c: char| c.is_whitespace() || c.is_control());
         if line.is_empty() {
             None
@@ -125,12 +151,13 @@ fn words(line: &str) -> Vec<(char, &str)> {
     result
 }
 
-fn find_format(data: &[u8], notes: &mut Notes, start: Instant, options: &LoadOptions) -> (Format, Option<Kind>) {
+fn find_format(data: &[u8], notes: &mut Notes, clock: &Clock) -> (Format, Stated) {
     let mut stated = Stated::default();
     let (mut diameters, mut implied, mut pointed) = ((f64::INFINITY, 0.0f64), false, false);
     let (mut leading, mut trailing, mut longest, mut largest) = (false, false, 0, 0.0f64);
+    let mut shortest = usize::MAX;
     for (i, line) in lines(data).enumerate() {
-        if i % 1024 == 0 && (start.elapsed() > options.max_time / 2 || (options.cancelled)()) {
+        if i % 1024 == 0 && clock.stop() {
             break;
         }
         stated.line(&line);
@@ -157,22 +184,29 @@ fn find_format(data: &[u8], notes: &mut Notes, start: Instant, options: &LoadOpt
                 leading |= digits.starts_with('0');
                 trailing |= digits.ends_with('0');
                 longest = longest.max(digits.len());
+                shortest = shortest.min(digits.len());
                 largest = largest.max(digits.parse().unwrap_or(0.0));
             }
         }
     }
-    let unit = stated.unit.unwrap_or_else(|| {
+    let unit = stated.unit.or(stated.unit_of_tools).unwrap_or_else(|| {
         // Drills are rarely thinner than 0.1 mm or thicker than a quarter inch.
         let unit = if diameters.1 > 0.3 || (diameters.1 > 0.0 && diameters.0 >= 0.1) { 1.0 } else { INCH };
         let (en, tr) = if unit == 1.0 { ("millimeters", "milimetre") } else { ("inches", "inç") };
         notes.add(&format!("The file does not name its unit; {en} were guessed."), &format!("Dosyada birim yazmıyor; {tr} tahmin edildi."));
         unit
     });
-    let trailing_omitted = stated.trailing_omitted.unwrap_or(leading && !trailing);
+    // Without any zeros omitted, all numbers have the same length. With leading
+    // zeros in numbers of different lengths, the trailing ones are omitted.
+    let whole = leading && shortest == longest;
+    let trailing_omitted = stated.trailing_omitted.unwrap_or(leading && (!trailing || !whole));
     let inch = unit == INCH;
     let (integer, decimal) = stated.digits.unwrap_or_else(|| {
-        if inch {
-            return (2, 4);
+        match longest {
+            // 2.4 and 3.3 are usual for 6 digits.
+            7 | 8 if whole => return if inch { (longest - 5, 5) } else { (longest - 4, 4) },
+            _ if inch => return (2, 4),
+            _ => {}
         }
         // 000.000 is usual, but some programs write more digits.
         let mut decimal = 3;
@@ -182,14 +216,15 @@ fn find_format(data: &[u8], notes: &mut Notes, start: Instant, options: &LoadOpt
         (3, decimal as usize)
     });
     // For inches there is only one common format, 2.4.
-    if implied && !pointed && (stated.trailing_omitted.is_none() || (stated.digits.is_none() && !inch)) {
+    let sure = whole && longest == integer + decimal && (stated.digits.is_some() || longest == 6);
+    if implied && !pointed && !sure && (stated.trailing_omitted.is_none() || (stated.digits.is_none() && !inch)) {
         let (en, tr) = if trailing_omitted { ("trailing", "sondaki") } else { ("leading", "baştaki") };
         notes.add(
             &format!("The file does not fully name its number format; {integer}.{decimal} without {en} zeros was guessed. Check the size."),
             &format!("Dosyada sayı biçimi tam yazmıyor; {integer}.{decimal}, {tr} sıfırlar yok diye tahmin edildi. Ölçüyü kontrol edin."),
         );
     }
-    (Format { unit, integer, decimal, trailing_omitted, pointed }, stated.function)
+    (Format { unit, integer, decimal, trailing_omitted, pointed }, stated)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -217,12 +252,14 @@ struct Reader<'a> {
     slot_open: bool,
     /// Where a pattern to be repeated starts and ends, and how far it was moved.
     pattern: Option<(usize, Option<usize>, Point)>,
+    /// The tool of each stroke.
+    owners: Vec<u32>,
     unknown: BTreeSet<String>,
     budget: usize,
 }
 
-pub fn read(data: &[u8], options: &LoadOptions, start: Instant, notes: &mut Notes) -> Result<Drill> {
-    let (format, function) = find_format(data, notes, start, options);
+pub fn read(data: &[u8], options: &LoadOptions, clock: &Clock, notes: &mut Notes) -> Result<Drill> {
+    let (format, stated) = find_format(data, notes, clock);
     let mut r = Reader {
         notes,
         format,
@@ -237,20 +274,19 @@ pub fn read(data: &[u8], options: &LoadOptions, start: Instant, notes: &mut Note
         down: None,
         slot_open: false,
         pattern: None,
+        owners: vec![],
         unknown: BTreeSet::new(),
         budget: options.max_pieces,
     };
+    for &(number, diameter) in &stated.tools {
+        r.define(number, diameter);
+    }
     let (mut header, mut ended) = (false, false);
     for (i, line) in lines(data).enumerate() {
-        if i % 256 == 0 {
-            if (options.cancelled)() {
-                return Err(Error::Cancelled);
-            }
-            if start.elapsed() > options.max_time {
-                r.notes.add("Reading took too long. Only a part is shown.", "Okuma çok uzun sürdü. Yalnızca bir bölümü gösteriliyor.");
-                ended = true;
-                break;
-            }
+        if i % 256 == 0 && clock.stop() {
+            r.notes.add("Reading took too long. Only a part is shown.", "Okuma çok uzun sürdü. Yalnızca bir bölümü gösteriliyor.");
+            ended = true;
+            break;
         }
         if r.budget == 0 {
             r.notes.add("The file is very detailed. Only a part is shown.", "Dosya çok ayrıntılı. Yalnızca bir bölümü gösteriliyor.");
@@ -271,6 +307,10 @@ pub fn read(data: &[u8], options: &LoadOptions, start: Instant, notes: &mut Note
             "METRIC" | "M71" => r.format.unit = 1.0,
             "INCH" | "M72" => r.format.unit = INCH,
             "ICI" => r.incremental = line.ends_with("ON"),
+            // A tool, and a hole for it
+            _ if !header && line.starts_with('T') && line.contains(['X', 'Y']) && !line.contains('C') => {
+                r.command(&line);
+            }
             _ if line.starts_with('T') && !line.starts_with("TC") => r.tool(&line, header),
             _ if header => {} // settings of the machine
             _ => {
@@ -281,6 +321,7 @@ pub fn read(data: &[u8], options: &LoadOptions, start: Instant, notes: &mut Note
             }
         }
     }
+    clock.result()?;
     if !ended {
         r.notes.add("The file has no end mark, so a part may be missing.", "Dosyada bitiş işareti yok, bir bölümü eksik olabilir.");
     }
@@ -293,7 +334,7 @@ pub fn read(data: &[u8], options: &LoadOptions, start: Instant, notes: &mut Note
         r.notes.add("The file does not state every tool size; those holes are drawn 0.3 mm wide.", "Dosyada bazı takım çapları yok; o delikler 0,3 mm çizildi.");
     }
     tools.sort_by_key(|t| t.number);
-    Ok(Drill { stream: r.stream, function, metric: r.format.unit == 1.0, tools })
+    Ok(Drill { stream: r.stream, function: stated.function, metric: r.format.unit == 1.0, tools })
 }
 
 impl Reader<'_> {
@@ -311,18 +352,25 @@ impl Reader<'_> {
             self.current = None; // put the tool away
             return;
         }
-        let index = *self.known.entry(number).or_insert_with(|| {
-            let color = (self.tools.len() % TOOL_COLOR_COUNT) as u32 + 1;
-            self.tools.push(Tool { number, color, ..Tool::default() });
-            self.tools.len() - 1
-        });
-        if let Some(d) = diameter {
-            self.tools[index].diameter = d;
-        }
+        let index = self.define(number, diameter.unwrap_or(0.0));
         if !header {
             self.current = Some(index);
             self.slot_open = false;
         }
+    }
+
+    /// Returns the index of the tool. A diameter of 0 changes nothing.
+    fn define(&mut self, number: u32, diameter: f64) -> usize {
+        let index = *self.known.entry(number).or_insert_with(|| {
+            let color = (self.tools.len() % TOOL_COLOR_COUNT) as u32 + 1;
+            self.budget = self.budget.saturating_sub(1);
+            self.tools.push(Tool { number, color, ..Tool::default() });
+            self.tools.len() - 1
+        });
+        if diameter > 0.0 {
+            self.tools[index].diameter = diameter;
+        }
+        index
     }
 
     fn coordinate(&self, text: &str) -> Option<f64> {
@@ -337,7 +385,7 @@ impl Reader<'_> {
             Some(v) if incremental => from[k] + v,
             Some(v) => v + self.zero[k],
             None => from[k],
-        })
+        }.clamp(-FARTHEST, FARTHEST))
     }
 
     fn unsupported(&mut self, text: &str) {
@@ -440,7 +488,7 @@ impl Reader<'_> {
             return false;
         }
         let from = self.at;
-        let end = self.moved(from, to, self.incremental).map(|c| c.clamp(-FARTHEST, FARTHEST));
+        let end = self.moved(from, to, self.incremental);
         self.at = end;
         match self.mode {
             Mode::Drill => self.hole(),
@@ -482,6 +530,7 @@ impl Reader<'_> {
         let (index, radius, color) = self.with_tool();
         self.tools[index].holes += 1;
         self.stream.stroke(self.at, self.at, radius, true, color);
+        self.owners.push(index as u32);
     }
 
     fn cut(&mut self, from: Point, path: &[Point], new: bool) {
@@ -492,6 +541,7 @@ impl Reader<'_> {
         let mut a = from;
         for &b in path {
             self.stream.stroke(a, b, radius, true, color);
+            self.owners.push(index as u32);
             a = b;
         }
     }
@@ -500,19 +550,20 @@ impl Reader<'_> {
         let Some((start, end, moved)) = &mut self.pattern else { return };
         let end = *end.get_or_insert(self.stream.strokes.len());
         for k in 0..2 {
-            moved[k] += step[k];
+            moved[k] = (moved[k] + step[k]).clamp(-FARTHEST, FARTHEST);
         }
         let by = *moved;
         let pattern: Vec<Stroke> = self.stream.strokes.get(*start..end).unwrap_or_default().to_vec();
+        let owners: Vec<u32> = self.owners.get(*start..end).unwrap_or_default().to_vec();
         if pattern.len() > self.budget {
             self.budget = 0;
             return;
         }
         self.budget -= pattern.len();
         let mut last = None;
-        for s in pattern {
+        for (s, owner) in pattern.into_iter().zip(owners) {
             let color = s.tag & 255;
-            if let Some(tool) = self.tools.iter_mut().find(|t| t.color == color) {
+            if let Some(tool) = self.tools.get_mut(owner as usize) {
                 if s.a == s.b {
                     tool.holes += 1;
                 } else if last != Some(s.a) {
@@ -522,6 +573,7 @@ impl Reader<'_> {
             last = Some(s.b);
             let shifted = |p: Point| [p[0] + by[0], p[1] + by[1]];
             self.stream.stroke(shifted(s.a), shifted(s.b), s.radius, true, color);
+            self.owners.push(owner);
         }
     }
 }

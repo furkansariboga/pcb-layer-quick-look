@@ -1,5 +1,6 @@
 //! Geometry: a list of painted things, and the areas they are made of.
 
+use crate::clock::Clock;
 use crate::model::CLEAR;
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay_rule::OverlayRule;
@@ -98,6 +99,12 @@ impl Stream {
         let tag = self.tag(dark, color);
         self.strokes.push(Stroke { a, b, radius, inner: 0.0, tag });
     }
+    /// The middle of a dark thing of some width. It is painted only where that thing
+    /// is thinner than a pixel, so that it does not break up or vanish.
+    pub fn hairline(&mut self, a: Point, b: Point, width: f64) {
+        let tag = self.tag(true, 0);
+        self.strokes.push(Stroke { a, b, radius: 0.0, inner: width.max(1e-6), tag });
+    }
     pub fn ring(&mut self, center: Point, radius: f64, inner: f64, dark: bool) {
         let tag = self.tag(dark, 0);
         self.strokes.push(Stroke { a: center, b: center, radius, inner, tag });
@@ -180,6 +187,65 @@ impl Stream {
         }
         (b[0][0] <= b[1][0] && b[0][1] <= b[1][1]).then_some(b)
     }
+}
+
+/// Below this mean width, an area gets hairlines along its edge.
+const THIN: f64 = 0.5;
+
+impl Stream {
+    pub fn thin_edges(&mut self, contour: &[Point]) {
+        let sides = || (0..contour.len()).map(|i| (contour[i], contour[(i + 1) % contour.len()]));
+        let origin = contour.first().copied().unwrap_or_default();
+        let area: f64 = sides().map(|(p, q)| (p[0] - origin[0]) * (q[1] - origin[1]) - (p[1] - origin[1]) * (q[0] - origin[0])).sum::<f64>() / 2.0;
+        let around: f64 = sides().map(|(p, q)| (q[0] - p[0]).hypot(q[1] - p[1])).sum();
+        let width = 2.0 * area.abs() / around;
+        if width < THIN {
+            for (p, q) in sides() {
+                self.hairline(p, q, width);
+            }
+        }
+    }
+}
+
+/// Sides that cross each other need time and memory for each crossing.
+const MAX_CROSSINGS: usize = 1_000_000;
+
+/// Whether an area has too many crossings, or there is no time to find out.
+pub fn is_tangled(contour: &[Point], clock: &Clock) -> bool {
+    if contour.len() < 1000 {
+        return false; // cannot be that bad
+    }
+    let mut sides: Vec<[Point; 2]> = (0..contour.len()).map(|i| [contour[i], contour[(i + 1) % contour.len()]]).collect();
+    // Along the axis where fewer sides are next to each other
+    let extent = |k: usize| sides.iter().map(|s| (s[1][k] - s[0][k]).abs()).sum::<f64>();
+    let range = |k: usize| {
+        let (low, high) = contour.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |b, p| (b.0.min(p[k]), b.1.max(p[k])));
+        (high - low).max(1e-9)
+    };
+    let k = usize::from(extent(1) / range(1) < extent(0) / range(0));
+    for s in &mut sides {
+        if s[0][k] > s[1][k] {
+            s.swap(0, 1);
+        }
+    }
+    sides.sort_by(|a, b| a[0][k].total_cmp(&b[0][k]));
+    let turn = |a: Point, b: Point, c: Point| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    let (mut crossings, mut looks) = (0, 0);
+    for (i, s) in sides.iter().enumerate() {
+        for t in sides[i + 1..].iter().take_while(|t| t[0][k] <= s[1][k]) {
+            looks += 1;
+            if looks % 4_000_000 == 0 && clock.stop() {
+                return true;
+            }
+            if turn(s[0], s[1], t[0]) * turn(s[0], s[1], t[1]) < 0.0 && turn(t[0], t[1], s[0]) * turn(t[0], t[1], s[1]) < 0.0 {
+                crossings += 1;
+                if crossings > MAX_CROSSINGS {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// How many lines an arc needs.

@@ -1,6 +1,7 @@
 // Sends real event objects to the viewer and checks what it does, without
 // showing a window: viewer-test <samples>
 #import <Cocoa/Cocoa.h>
+#import <Quartz/Quartz.h>
 
 #import "PLQDrawing.h"
 #import "PLQViewerView.h"
@@ -237,6 +238,49 @@ int main(int argc, char **argv) {
         [viewer setFrameSize:NSMakeSize(610, 410)];
         for (NSView *v in viewer.subviews)
             if ([v isKindOfClass:NSVisualEffectView.class]) CHECK(v.hidden);  // no tools on top of the message
+
+        // The list of tools never reaches the bar, and shows what there is room for.
+        NSMutableString *many = [NSMutableString stringWithString:@"M48\nMETRIC\n"];
+        for (int i = 1; i <= 30; ++i) [many appendFormat:@"T%dC%d.%d\n", i, i / 10, i % 10];
+        [many appendString:@"%\n"];
+        for (int i = 1; i <= 30; ++i) [many appendFormat:@"T%d\nX%d.0Y%d.0\n", i, i * 3, i % 7 * 5];
+        [many appendString:@"M30\n"];
+        CHECK([many writeToFile:sample(@"many.drl") atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        [viewer setFrameSize:NSMakeSize(700, 640)];
+        CHECK(load(sample(@"many.drl")) == nil);
+        NSTextField *list = [viewer valueForKey:@"_toolList"];
+        NSView *bar = [viewer valueForKey:@"_bar"];
+        for (NSNumber *height in @[ @640, @420, @360, @320, @300, @260, @640 ]) {
+            [viewer setFrameSize:NSMakeSize(700, height.doubleValue)];
+            [viewer layoutSubtreeIfNeeded];
+            NSUInteger lines = [list.stringValue componentsSeparatedByString:@"\n"].count;
+            printf("%d high: %lu lines, %.0f above the bar%s\n", height.intValue, (unsigned long)lines, NSMinY(list.frame) - NSMaxY(bar.frame), list.hidden ? ", hidden" : "");
+            CHECK(list.hidden || NSMinY(list.frame) >= NSMaxY(bar.frame));
+            CHECK(height.intValue < 300 || !list.hidden);
+            CHECK(height.intValue != 640 || lines == 15);
+            wholeView(sample([NSString stringWithFormat:@"whole-many-%@.png", height]));
+        }
+
+        // A preview that disappears while it loads is loaded when it comes back.
+        NSViewController<QLPreviewingController> *preview = [[NSClassFromString(@"PreviewViewController") alloc] init];
+        PLQViewerView *shown = (PLQViewerView *)preview.view;
+        void (^wait)(double) = ^(double seconds) { [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]]; };
+        __block int answers = 0;
+        [preview viewWillAppear];
+        [preview preparePreviewOfFileAtURL:[NSURL fileURLWithPath:sample(@"board-F_Cu.gbr")] completionHandler:^(NSError *error) { ++answers; }];
+        [preview viewDidDisappear];
+        wait(1);
+        CHECK(answers == 1 && [shown snapshot] == nil);
+        [preview viewWillAppear];
+        wait(2);
+        CHECK(answers == 1 && [shown snapshot] != nil);
+        // What is already shown stays as it is.
+        [shown zoomIn:nil];
+        NSDictionary *zoomedIn = shown.cameraState;
+        [preview viewDidDisappear];
+        [preview viewWillAppear];
+        wait(0.5);
+        CHECK([shown snapshot] != nil && [shown.cameraState isEqual:zoomedIn]);
 
         // Quick Look keeps the keyboard, and dragging doesn't move the window.
         CHECK(!viewer.eventView.acceptsFirstResponder && !viewer.eventView.mouseDownCanMoveWindow);

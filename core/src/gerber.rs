@@ -1,19 +1,21 @@
 //! Reads Gerber: RS-274X with the attributes of X2, and old commands.
 
 use crate::aperture::{Aperture, Macro};
+use crate::clock::Clock;
 use crate::layer::Kind;
-use crate::model::{Error, LoadOptions, Result};
+use crate::model::{LoadOptions, Result};
 use crate::notes::Notes;
 use crate::shape::{self, Contour, Point, Stream, Transform};
 use std::collections::{BTreeSet, HashMap};
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::rc::Rc;
-use std::time::Instant;
 
 const INCH: f64 = 25.4;
 /// Millimeters. Nothing real is that far away, and it keeps the math safe.
 const FARTHEST: f64 = 1e6;
 const MAX_NESTING: usize = 16;
+/// Lines of a macro. Real ones have a few dozen.
+const MAX_MACRO: usize = 20_000;
 /// The width of lines whose aperture is missing.
 const UNKNOWN_WIDTH: f64 = 0.1;
 
@@ -46,7 +48,7 @@ pub struct Layer {
 }
 
 struct Reader<'a> {
-    options: &'a LoadOptions<'a>,
+    clock: &'a Clock<'a>,
     notes: &'a mut Notes,
     /// What still may be painted.
     budget: usize,
@@ -89,9 +91,9 @@ struct Reader<'a> {
     ended: bool,
 }
 
-pub fn read(data: &[u8], options: &LoadOptions, start: Instant, notes: &mut Notes) -> Result<Layer> {
+pub fn read(data: &[u8], options: &LoadOptions, clock: &Clock, notes: &mut Notes) -> Result<Layer> {
     let mut r = Reader {
-        options,
+        clock,
         notes,
         budget: options.max_pieces,
         streams: vec![Stream::default()],
@@ -126,12 +128,14 @@ pub fn read(data: &[u8], options: &LoadOptions, start: Instant, notes: &mut Note
         regions: 0,
         ended: false,
     };
-    r.run(data, start)?;
-    Ok(r.finish())
+    r.run(data);
+    let layer = r.finish();
+    clock.result()?;
+    Ok(layer)
 }
 
 impl Reader<'_> {
-    fn run(&mut self, data: &[u8], start: Instant) -> Result<()> {
+    fn run(&mut self, data: &[u8]) {
         let mut at = 0;
         let mut count = 0u32;
         let clean = |bytes: &[u8]| -> String {
@@ -140,39 +144,37 @@ impl Reader<'_> {
         };
         while at < data.len() && !self.ended {
             count += 1;
-            if count.is_multiple_of(256) {
-                if (self.options.cancelled)() {
-                    return Err(Error::Cancelled);
-                }
-                if start.elapsed() > self.options.max_time {
-                    self.notes.add("Reading took too long. Only a part is shown.", "Okuma çok uzun sürdü. Yalnızca bir bölümü gösteriliyor.");
-                    return Ok(());
-                }
+            if self.clock.stopped() || (count.is_multiple_of(256) && self.clock.stop()) {
+                return;
             }
             if self.budget == 0 {
                 self.notes.add("The file is very detailed. Only a part is shown.", "Dosya çok ayrıntılı. Yalnızca bir bölümü gösteriliyor.");
-                return Ok(());
+                return;
             }
             let rest = &data[at..];
             if rest[0].is_ascii_whitespace() || rest[0] == b'*' || rest[0].is_ascii_control() {
                 at += 1;
             } else if rest[0] == b'%' {
                 let end = rest[1..].iter().position(|&c| c == b'%').map_or(rest.len(), |n| n + 1);
-                let parts: Vec<String> = rest[1..end].split(|&c| c == b'*').map(clean).collect();
-                self.extended(&parts);
+                self.extended(rest[1..end].split(|&c| c == b'*').map(clean));
                 at += end + 1;
             } else {
-                // A % here means that the * is missing.
-                let end = rest.iter().position(|&c| c == b'*' || c == b'%').unwrap_or(rest.len());
+                // A % here means that the * is missing. Comments may contain one, but not at the start of a line.
+                let comment = is_comment(rest);
+                let ends = |i: usize| rest[i] == b'*' || (rest[i] == b'%' && (!comment || matches!(rest[i - 1], b'\n' | b'\r')));
+                let end = (1..rest.len()).find(|&i| ends(i)).unwrap_or(rest.len());
                 let text = clean(&rest[..end]);
-                self.command(&text);
+                if comment {
+                    self.comment(text[1..].trim_start_matches(['0', '4']));
+                } else {
+                    self.command(&text);
+                }
                 at += end + usize::from(rest.get(end) == Some(&b'*'));
             }
         }
         if !self.ended {
             self.notes.add("The file has no end mark, so a part may be missing.", "Dosyada bitiş işareti yok, bir bölümü eksik olabilir.");
         }
-        Ok(())
     }
 
     fn unit(&mut self) -> f64 {
@@ -209,6 +211,7 @@ impl Reader<'_> {
             match letter {
                 b'G' => match code() {
                     Some(4) => {
+                        // After other codes
                         self.comment(&text[at..]);
                         return;
                     }
@@ -424,6 +427,11 @@ impl Reader<'_> {
                 let area = aperture.sweep(a, b, &t);
                 self.budget = self.budget.saturating_sub(area.len() * 2);
                 self.stream().convex(&area, dark);
+                if let (true, Some(width)) = (dark, aperture.width()) {
+                    self.budget = self.budget.saturating_sub(1);
+                    let width = width * self.scale;
+                    self.stream().hairline(a, b, width);
+                }
             }
             a = b;
         }
@@ -456,6 +464,24 @@ impl Reader<'_> {
         self.regions += 1;
         let dark = self.dark;
         self.budget = self.budget.saturating_sub(contour.len());
+        if self.clock.stop() {
+            return;
+        }
+        if dark {
+            let before = self.stream().len();
+            self.stream().thin_edges(&contour);
+            let added = self.stream().len() - before;
+            self.budget = self.budget.saturating_sub(added);
+        }
+        if shape::is_tangled(&contour, self.clock) {
+            self.notes.add("Some areas cross themselves too often; only their edge is drawn.", "Bazı alanlar kendini çok fazla kesiyor; yalnızca kenarları çizildi.");
+            let count = contour.len().min(self.budget);
+            for side in contour.windows(2).take(count) {
+                self.stream().stroke(side[0], side[1], 0.0, dark, 0);
+            }
+            self.budget -= count;
+            return;
+        }
         if !self.stream().area(&[contour], dark) {
             self.notes.add("Some areas are damaged and are left out.", "Bazı alanlar bozuk, atlandı.");
         }
@@ -464,7 +490,7 @@ impl Reader<'_> {
     fn comment(&mut self, text: &str) {
         // The X2 attributes of files that also old programs can read.
         if let Some(attribute) = text.trim_start().strip_prefix("#@!") {
-            self.attribute(attribute.trim());
+            self.attribute(attribute.trim().trim_matches('%'));
         }
     }
 
@@ -477,16 +503,27 @@ impl Reader<'_> {
 
     // Extended codes
 
-    fn extended(&mut self, parts: &[String]) {
-        let mut parts = parts.iter().map(|p| p.trim()).filter(|p| !p.is_empty());
+    fn extended(&mut self, parts: impl Iterator<Item = String>) {
+        let mut parts = parts.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
+        let mut count = 0u32;
         while let Some(text) = parts.next() {
+            let text = text.as_str();
+            count += 1;
+            if self.budget == 0 || self.clock.stopped() || (count.is_multiple_of(256) && self.clock.stop()) {
+                return;
+            }
             let (Some(code), Some(rest)) = (text.get(..2), text.get(2..)) else {
                 self.command(text);
                 continue;
             };
             match code {
                 "AM" => {
-                    self.macros.insert(rest.trim().into(), Macro::new(parts.by_ref().map(String::from).collect()));
+                    let body: Vec<String> = parts.by_ref().take(MAX_MACRO).collect();
+                    if body.len() == MAX_MACRO {
+                        self.unsupported(&format!("AM{}", rest.chars().take(10).collect::<String>()));
+                    }
+                    self.budget -= 1;
+                    self.macros.insert(rest.trim().into(), Macro::new(body));
                     return;
                 }
                 "AD" => self.define(rest),
@@ -503,7 +540,7 @@ impl Reader<'_> {
                 "SR" => self.step_and_repeat(rest),
                 "AB" => self.block(rest),
                 "TF" => self.attribute(text),
-                "TA" | "TO" | "TD" | "LN" | "IN" | "IJ" | "IO" | "PF" => {} // names, and positions on film
+                "TA" | "TO" | "TD" | "LN" | "IN" | "IC" | "IJ" | "IO" | "PF" => {} // names, character sets, and positions on film
                 "IP" => self.negative = rest.trim() == "NEG",
                 "AS" => self.swap_axes = rest.trim() == "AYBX",
                 "MI" => self.image_mirror = (value_after(rest, 'A') == Some(1.0), value_after(rest, 'B') == Some(1.0)),
@@ -550,7 +587,7 @@ impl Reader<'_> {
         let aperture = if let (&[template @ (b'C' | b'R' | b'O' | b'P')], false) = (name.as_bytes(), self.macros.contains_key(name)) {
             Aperture::standard(template, &values, unit)
         } else if let Some(m) = self.macros.get(name) {
-            let (aperture, ok) = m.build(&values, unit);
+            let (aperture, ok) = m.build(&values, unit, self.clock);
             if !ok {
                 self.notes.add(
                     &format!("Parts of the aperture macro “{name}” are not understood."),
@@ -563,7 +600,7 @@ impl Reader<'_> {
         };
         match aperture {
             Some(a) => {
-                self.budget = self.budget.saturating_sub(a.stream.len());
+                self.budget = self.budget.saturating_sub(a.stream.len() + a.hull.len() + 1);
                 self.missing.remove(&code);
                 self.apertures.insert(code, Rc::new(a));
             }
@@ -633,6 +670,9 @@ impl Reader<'_> {
     fn finish(mut self) -> Layer {
         self.close_contour();
         while self.close().is_some() {}
+        if self.clock.stopped() {
+            self.notes.add("Reading took too long. Only a part is shown.", "Okuma çok uzun sürdü. Yalnızca bir bölümü gösteriliyor.");
+        }
         if self.budget == 0 {
             self.notes.add("The file is very detailed. Only a part is shown.", "Dosya çok ayrıntılı. Yalnızca bir bölümü gösteriliyor.");
         }
@@ -694,6 +734,13 @@ impl Reader<'_> {
         let (x, y) = (turn([m[0][0], m[1][0]]), turn([m[0][1], m[1][1]]));
         Transform { m: [[x[0], y[0]], [x[1], y[1]]], t: turn(self.image_offset) }
     }
+}
+
+/// G04 or G4
+fn is_comment(text: &[u8]) -> bool {
+    let Some(rest) = text.strip_prefix(b"G").or(text.strip_prefix(b"g")) else { return false };
+    let code = rest.strip_prefix(b"0").unwrap_or(rest);
+    code.first() == Some(&b'4') && (code.len() < rest.len() || !code.get(1).is_some_and(u8::is_ascii_digit))
 }
 
 /// In units of the file. A decimal point is not allowed, but some programs write it.

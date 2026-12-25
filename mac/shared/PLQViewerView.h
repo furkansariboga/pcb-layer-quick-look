@@ -9,6 +9,8 @@ NS_ASSUME_NONNULL_BEGIN
 // `completion` runs on the main thread, and not at all after a newer load.
 - (void)loadURL:(NSURL *)url completion:(nullable void (^)(NSError *_Nullable error))completion;
 - (void)cancel;
+// Loads again what `cancel` stopped. Does nothing if nothing was stopped.
+- (void)resume;
 
 // By default, the look follows the appearance of the view.
 @property(nonatomic) BOOL dark;

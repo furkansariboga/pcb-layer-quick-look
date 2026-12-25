@@ -2,6 +2,12 @@
 
 use crate::layer::BACKGROUND;
 use crate::model::{Capsule, Model, CLEAR};
+use std::time::{Duration, Instant};
+
+/// Then the picture stays as it is.
+const MAX_TIME: Duration = Duration::from_secs(6);
+/// How many samples and rows are painted between two looks at the clock.
+const LOOK_AFTER: usize = 5_000_000;
 
 /// Samples per pixel, in each direction.
 const FINE: usize = 4;
@@ -56,7 +62,7 @@ pub fn render(model: &Model, width: u32, height: u32, dark: bool) -> Vec<u8> {
 
 /// One byte for each sample: 0 for the background, or a palette index plus 1.
 pub fn paint(model: &Model, width: usize, height: usize, window: Window) -> Vec<u8> {
-    let mut canvas = Canvas { samples: vec![0; width * height], width, height };
+    let mut canvas = Canvas { samples: vec![0; width * height], width, height, work: 0, end: Instant::now() + MAX_TIME, late: false };
     let s = window.scale;
     let place = |p: [f32; 2]| {
         [(f64::from(p[0]) - window.middle[0]) * s + width as f64 / 2.0, height as f64 / 2.0 - (f64::from(p[1]) - window.middle[1]) * s]
@@ -65,16 +71,16 @@ pub fn paint(model: &Model, width: usize, height: usize, window: Window) -> Vec<
     let mut capsules = model.capsules.iter().peekable();
     let mut triangles = model.indices.chunks_exact(3).peekable();
     let order_of = |t: &[u32]| model.vertices.get(t[0] as usize).map_or(0, |v| v.tag >> 8);
-    loop {
+    while !canvas.late {
         let (a, b) = (capsules.peek().map(|c| c.tag >> 8), triangles.peek().map(|t| order_of(t)));
         let order = match (a, b) {
             (None, None) => break,
             (a, b) => a.unwrap_or(u32::MAX).min(b.unwrap_or(u32::MAX)),
         };
-        while let Some(c) = capsules.next_if(|c| c.tag >> 8 <= order) {
+        while let Some(c) = capsules.next_if(|c| !canvas.late && c.tag >> 8 <= order) {
             canvas.capsule(place(c.a), place(c.b), c, s, value(c.tag));
         }
-        while let Some(t) = triangles.next_if(|t| order_of(t) <= order) {
+        while let Some(t) = triangles.next_if(|t| !canvas.late && order_of(t) <= order) {
             let corners = [0, 1, 2].map(|i| model.vertices.get(t[i] as usize));
             if let [Some(a), Some(b), Some(c)] = corners {
                 canvas.triangle([place(a.position), place(b.position), place(c.position)], value(a.tag));
@@ -88,8 +94,19 @@ struct Canvas {
     samples: Vec<u8>,
     width: usize,
     height: usize,
+    /// Since the last look at the clock.
+    work: usize,
+    end: Instant,
+    late: bool,
 }
 impl Canvas {
+    fn count(&mut self, work: usize) {
+        self.work += work;
+        if self.work > LOOK_AFTER {
+            self.work = 0;
+            self.late = Instant::now() > self.end;
+        }
+    }
     /// Rows whose middle is between two heights.
     fn rows(&self, low: f64, high: f64) -> std::ops::Range<usize> {
         let clamp = |v: f64| (v - 0.5).ceil().clamp(0.0, self.height as f64) as usize;
@@ -98,13 +115,21 @@ impl Canvas {
     fn span(&mut self, y: usize, from: f64, to: f64, value: u8) {
         let clamp = |v: f64| (v - 0.5).ceil().clamp(0.0, self.width as f64) as usize;
         let (a, b) = (clamp(from), clamp(to));
+        self.count(b.saturating_sub(a) + 10);
         if a < b {
             self.samples[y * self.width + a..y * self.width + b].fill(value);
         }
     }
     fn capsule(&mut self, a: [f64; 2], b: [f64; 2], c: &Capsule, scale: f64, value: u8) {
         let mut r = f64::from(c.radius) * scale;
-        let inner = f64::from(c.inner) * scale;
+        let mut inner = f64::from(c.inner) * scale;
+        if c.radius == 0.0 && c.inner > 0.0 {
+            // A hairline: only for what is thinner than this
+            if inner >= 1.5 {
+                return;
+            }
+            inner = 0.0;
+        }
         if value != 0 {
             r = r.max(0.75); // stays visible
         }

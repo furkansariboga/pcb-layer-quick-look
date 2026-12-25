@@ -65,6 +65,7 @@ da gösterir.
 - Birçok dosyada hâlâ bulunan eski komutlar: `G54`, `G70`, `G90`, `IP`, `LN`, `MI`, `SF` gibi
 - Dosyadaki bilgilerden veya dosya adından katmanın türü. Bakır, lehim maskesi, pasta,
   serigrafi ve kart sınırının kendi rengi vardır.
+- İnce çizgiler ve alanlar; çizim küçükken de görünür kalır
 - Çizimin boyutu; ped, çizgi ve alan sayısı
 
 **Excellon** delik dosyaları:
@@ -72,7 +73,8 @@ da gösterir.
 - Delikler, yuvalar (`G85`), yaylı freze yolları ve tekrarlanan desenler
 - Her takım için bir renk; çapını, delik ve yuva sayısını gösteren bir tablo
 - Metrik ve inç dosyalar, ondalık noktalı veya noktasız. Birçok dosya sayı biçimini
-  yazmaz. O zaman uygulama biçimi tahmin eder ve turuncu bir yazı bunu söyler.
+  yazmaz. O zaman uygulama biçimi açıklama satırlarından ve sayıların uzunluğundan
+  bulur. Sonuç kesin değilse turuncu bir yazı bunu söyler.
 
 İmlecin konumu her zaman milimetre ve inç olarak görünür. Önizleme macOS'in açık veya koyu
 görünümüne uyar, bir düğme bunu değiştirir. Finder küçük resimleri de gösterir. Uygulama

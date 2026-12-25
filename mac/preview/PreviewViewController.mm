@@ -35,6 +35,11 @@
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC * 4 / 10), dispatch_get_main_queue(), ready);
 }
 
+// Quick Look may show a preview again that it took away while it was loading.
+- (void)viewWillAppear {
+    [super viewWillAppear];
+    [(PLQViewerView *)self.view resume];
+}
 - (void)viewDidDisappear {
     [super viewDidDisappear];
     [(PLQViewerView *)self.view cancel];

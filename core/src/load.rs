@@ -1,11 +1,11 @@
+use crate::clock::Clock;
 use crate::gerber;
 use crate::excellon;
 use crate::layer::Kind;
 use crate::model::{Capsule, Error, Format, LoadOptions, Model, Result, Vertex};
 use crate::notes::Notes;
-use crate::shape::Stream;
+use crate::shape::{Stream, Stroke};
 use std::path::Path;
-use std::time::Instant;
 
 const MAX_FILE_SIZE: u64 = 300_000_000;
 /// How much of a file is looked at to recognize it.
@@ -69,23 +69,25 @@ pub fn load_bytes(data: &[u8], name: &str, options: &LoadOptions) -> Result<Mode
     if data.trim_ascii().is_empty() {
         return fail("The file is empty.", "Dosya boş.");
     }
-    let start = Instant::now();
+    // Some programs start a text with this mark.
+    let data = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
+    let clock = Clock::new(options);
     let mut notes = Notes::new(options.lang);
     let mut model = match recognize(data) {
         Some(Format::Gerber) => {
-            let layer = gerber::read(data, options, start, &mut notes)?;
+            let layer = gerber::read(data, options, &clock, &mut notes)?;
             let from_name = Kind::from_name(name);
             let kind = layer.function.or(from_name).unwrap_or_default();
             // For the outline, the middle of the line is the edge of the board.
-            let mut model = place(layer.stream, kind != Kind::Outline);
+            let mut model = place(layer.stream, kind != Kind::Outline, &mut notes);
             model.kind_guessed = layer.function.is_none() && from_name.is_some();
             Model { kind, metric: layer.metric, flashes: layer.flashes, strokes: layer.strokes, regions: layer.regions, ..model }
         }
         Some(Format::Excellon) => {
-            let drill = excellon::read(data, options, start, &mut notes)?;
+            let drill = excellon::read(data, options, &clock, &mut notes)?;
             let from_name = Kind::drill_from_name(name);
             let kind = drill.function.or(from_name).unwrap_or(Kind::Drill);
-            let mut model = place(drill.stream, true);
+            let mut model = place(drill.stream, true, &mut notes);
             model.kind_guessed = drill.function.is_none() && from_name.is_some();
             Model { format: Format::Excellon, kind, metric: drill.metric, tools: drill.tools, ..model }
         }
@@ -103,10 +105,51 @@ pub fn load_bytes(data: &[u8], name: &str, options: &LoadOptions) -> Result<Mode
     Ok(model)
 }
 
-fn place(stream: Stream, width: bool) -> Model {
+/// How often things may cover the whole layer before only the top ones are kept.
+/// Real layers stay far below this. A graphics card would be busy for minutes.
+const MAX_COVER: f64 = 300.0;
+
+fn thin_out(stream: &mut Stream, side: f64) -> bool {
+    // The same thing again changes nothing.
+    stream.strokes.dedup_by(|a, b| a.a == b.a && a.b == b.b && a.radius == b.radius && a.inner == b.inner && a.tag == b.tag);
+    let most = side * side;
+    if !(most > 0.0) {
+        return false;
+    }
+    let stroke = |s: &Stroke| (((s.b[0] - s.a[0]).hypot(s.b[1] - s.a[1]) + 2.0 * s.radius) * 2.0 * s.radius).min(most);
+    let points = &stream.points;
+    let triangle = |t: &[u32]| {
+        let [a, b, c] = [0, 1, 2].map(|i| points[t[i] as usize].0);
+        (((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() / 2.0).min(most)
+    };
+    let (mut i, mut j) = (stream.strokes.len(), stream.indices.len() / 3);
+    let mut left = most * MAX_COVER;
+    // From the top down
+    while left > 0.0 && (i > 0 || j > 0) {
+        let order = |t: usize| points[stream.indices[t * 3] as usize].1 >> 8;
+        if j == 0 || (i > 0 && stream.strokes[i - 1].tag >> 8 >= order(j - 1)) {
+            i -= 1;
+            left -= stroke(&stream.strokes[i]);
+        } else {
+            j -= 1;
+            left -= triangle(&stream.indices[j * 3..j * 3 + 3]);
+        }
+    }
+    if left > 0.0 {
+        return false;
+    }
+    stream.strokes.drain(..i);
+    stream.indices.drain(..j * 3);
+    true
+}
+
+fn place(mut stream: Stream, width: bool, notes: &mut Notes) -> Model {
     let bounds = stream.bounds(width, false).or_else(|| stream.bounds(true, true)).unwrap_or_default();
     let [low, high] = bounds;
     let center = [(low[0] + high[0]) / 2.0, (low[1] + high[1]) / 2.0];
+    if thin_out(&mut stream, (high[0] - low[0]).max(high[1] - low[1])) {
+        notes.add("The file is very detailed. Only a part is shown.", "Dosya çok ayrıntılı. Yalnızca bir bölümü gösteriliyor.");
+    }
     let local = |p: [f64; 2]| [(p[0] - center[0]) as f32, (p[1] - center[1]) as f32];
     Model {
         center,

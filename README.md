@@ -65,6 +65,7 @@ the extension is active.
 - Old commands that many files still have, such as `G54`, `G70`, `G90`, `IP`, `LN`, `MI` and `SF`
 - The kind of layer, from the attributes in the file or from its name. Copper, solder
   mask, paste, silkscreen and outline have their own colors.
+- Thin lines and areas, which stay visible when the drawing is small
 - The size of the drawing, and the number of pads, lines and areas
 
 **Excellon** drill files:
@@ -72,7 +73,8 @@ the extension is active.
 - Holes, slots (`G85`), routed paths with arcs, and repeated patterns
 - A color for each tool, and a table with its diameter and its number of holes and slots
 - Metric and inch files, with or without decimal points. Many files do not state their
-  number format. Then the app guesses it, and an orange note says so.
+  number format. Then the app works it out from comments and from the lengths of the
+  numbers. If that is not certain, an orange note says so.
 
 The position of the pointer is always shown in millimeters and inches. The preview
 follows the light or dark look of macOS, and a button changes it. Finder also gets

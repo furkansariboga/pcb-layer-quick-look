@@ -49,6 +49,8 @@ impl Default for LoadOptions<'_> {
 pub const CLEAR: u32 = 255;
 
 /// A line with round ends. With `a == b` it is a disc, and `inner` its hole.
+/// With `radius == 0` and `inner > 0` it is the middle of something that is `inner`
+/// wide, to be painted only while that is thinner than a pixel.
 /// Millimeters, relative to `Model::center`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]

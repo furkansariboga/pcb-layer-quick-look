@@ -1,5 +1,6 @@
 mod common;
 use common::*;
+use pcb_core::Model;
 use pcb_core::layer::{Kind, Side};
 use pcb_core::{load_bytes, Lang, LoadOptions};
 use std::f64::consts::PI;
@@ -333,4 +334,44 @@ fn problems_are_named() {
     let m = load_bytes(gerber("D77*X0Y0D03*").as_bytes(), "x.gtl", &turkish).unwrap();
     assert!(m.note.contains("ince çizildi"), "{}", m.note);
     assert_eq!(m.kind.label(Lang::Turkish), "Üst bakır");
+}
+
+#[test]
+fn thin_shapes_stay_visible() {
+    // 0.02 mm wide, seen at 4 samples per millimeter
+    let seen = |m: &Model| {
+        let samples = pcb_core::raster::paint(m, 480, 80, pcb_core::raster::Window { scale: 4.0, middle: [0.0; 2] });
+        (0..480).filter(|x| (0..80).any(|y| samples[y * 480 + x] > 0)).count()
+    };
+    let line = mm("%ADD12R,0.02X0.02*%D12*X0Y0D02*X100000000Y3000000D01*");
+    assert!(seen(&line) >= 398, "{}", seen(&line));
+    let area = mm("G36*X0Y0D02*X100000000Y3000000D01*Y3020000D01*X0Y20000D01*Y0D01*G37*");
+    assert!(seen(&area) >= 398, "{}", seen(&area));
+    let pad = mm("%ADD12R,100X0.02*%D12*X0Y0D03*");
+    assert!(seen(&pad) >= 398, "{}", seen(&pad));
+    // Near by, they have their real width.
+    for m in [&line, &area, &pad] {
+        assert!(!dark(m, m.center[0], m.center[1] + 0.012) && dark(m, m.center[0], m.center[1] + 0.008));
+    }
+}
+
+#[test]
+fn byte_order_mark() {
+    assert_eq!(load(&format!("\u{feff}{}", gerber("D10*X0Y0D03*"))).note, "");
+}
+
+#[test]
+fn comments_with_other_signs() {
+    // EAGLE writes X2 attributes like this.
+    let text = "G04 EAGLE Gerber X2 export*\nG04 #@! %TF.FileFunction,Copper,L1,Bot,Mixed*\nG75*\n%MOMM*%\n%FSLAX34Y34*%\n%LPD*%\n%ADD10C,1.5*%\nD10*\n\
+        X100000Y0D03*\nM02*\n";
+    let m = load(text);
+    assert_eq!((m.kind, m.note.as_str()), (Kind::Copper(Side::Bottom), ""));
+    size(&m, 1.5, 1.5);
+    near(m.center[0], 10.0, 1e-9);
+    // Numbers and signs
+    let m = mm("G04 --Define--*G04 73e50abd 7*G04*G4 -1.5 X9Y9D03*%ICAS*%D10*X0Y0D03*");
+    assert_eq!((m.note.as_str(), m.flashes), ("", 1));
+    // The * of a comment is missing.
+    size(&mm("G04 no end\n%ADD12C,3*%\nD12*X0Y0D03*"), 3.0, 3.0);
 }

@@ -45,7 +45,16 @@ vertex Round round_vertex(uint corner [[vertex_id]], uint i [[instance_id]], dev
     out.b = place(float2(c.b), u);
     // The thinnest lines stay visible.
     float radius = (c.tag & 255) == 255 ? c.radius * u.scale : max(c.radius * u.scale, 0.6);
-    out.radii = float2(radius, c.inner * u.scale);
+    // A hairline: the middle of something that is painted by itself, unless it
+    // is thinner than a pixel.
+    bool hairline = c.radius == 0 && c.inner > 0;
+    if (hairline && c.inner * u.scale >= 1.2) {
+        out.position = float4(2, 2, 2, 1);  // outside the picture
+        out.color = 0;
+        out.radii = 0;
+        return out;
+    }
+    out.radii = float2(radius, hairline ? 0 : c.inner * u.scale);
     float2 v = out.b - out.a;
     float l = length(v);
     v = l > 1e-6 ? v / l : float2(1, 0);

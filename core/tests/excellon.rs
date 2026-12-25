@@ -90,3 +90,53 @@ fn attributes() {
     let m = load("M48\n;TYPE=PLATED\nMETRIC\nT1C1.0\n%\nT1\nX1.0Y2.0\nM30\n");
     assert_eq!(m.kind, Kind::PlatedDrill);
 }
+
+#[test]
+fn repeated_holes_belong_to_their_tool() {
+    // The 11th tool has the color of the first one.
+    let tools: String = (1..=11).map(|n| format!("T{n}C{n}.0\n")).collect();
+    let m = load(&format!("M48\nMETRIC\n{tools}%\nT1\nX0.Y0.\nT11\nM25\nX5.Y5.\nM01\nM02X10.Y0.\nM08\nM30\n"));
+    let holes: Vec<_> = m.tools.iter().map(|t| (t.number, t.holes)).collect();
+    assert_eq!(holes, [(1, 1), (11, 2)]);
+}
+
+#[test]
+fn hole_in_the_line_of_its_tool() {
+    let m = load("\u{feff}M48\nMETRIC\nT1C1.0\nT2C2.0\n%\nT1X1.Y1.\nT2X5.Y1.\nX9.\nM30\n");
+    let holes: Vec<_> = m.tools.iter().map(|t| (t.number, t.holes)).collect();
+    assert_eq!(holes, [(1, 1), (2, 2)]);
+}
+
+#[test]
+fn tools_in_comments() {
+    // Allegro
+    let m = load(";LEADER: 12\n;T01 Holesize 1. = 40.000000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 2\n\
+        ;   Holesize 2. = 100.0 Tolerance = +0.0/-0.0 NON_PLATED MILS Quantity = 1\n%\nG90\nT01\nX010000Y000000\nX020000Y000125\nT02\nX010000Y010000\nM30\n");
+    let tools: Vec<_> = m.tools.iter().map(|t| (t.number, (t.diameter * 1000.0).round(), t.holes)).collect();
+    assert_eq!(tools, [(1, 1016.0, 2), (2, 2540.0, 1)]);
+    assert_eq!(m.note, "");
+    near(m.size[0], 25.4 + 1.016 / 2.0 + 2.54 / 2.0, 0.002);
+}
+
+#[test]
+fn number_formats_from_the_lengths() {
+    let width = |header: &str, numbers: [&str; 2]| {
+        let m = load(&format!("M48\n{header}\nT1C0.1\n%\nT1\nX{}Y0\nX{}Y0\nM30\n", numbers[0], numbers[1]));
+        (m.size[0] - m.tools[0].diameter, m.note)
+    };
+    // All with the same length: no zeros are omitted.
+    for (header, numbers, wanted) in [
+        ("INCH", ["001250", "021250"], 50.8),
+        ("INCH", ["00125000", "00325000"], 50.8),
+        ("METRIC", ["001250", "021250"], 20.0),
+        ("METRIC,0000.00", ["001250", "003250"], 20.0),
+        ("; Format  : 2.4 / Absolute / MM / Leading\nMETRIC,TZ", ["1250", "201250"], 20.0),
+        // Different lengths with leading zeros: the trailing ones are omitted.
+        ("INCH", ["01", "0301"], 2.01 * 25.4),
+        ("INCH", ["010", "03"], 50.8),
+    ] {
+        near(width(header, numbers).0, wanted, 0.002);
+    }
+    assert_eq!(width("METRIC,0000.00", ["001250", "003250"]).1, "");
+    assert!(width("INCH", ["00125000", "00325000"]).1.contains("3.5"));
+}

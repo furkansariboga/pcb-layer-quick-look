@@ -1,5 +1,6 @@
 //! Apertures, and the macros that define their shape.
 
+use crate::clock::Clock;
 use crate::shape::{self, combine, outward, rectangle, rotated, Contour, Point, Stream, Transform};
 
 #[derive(Clone, Debug, Default)]
@@ -13,14 +14,22 @@ pub struct Aperture {
     pub is_block: bool,
 }
 impl Aperture {
-    fn from_stream(stream: Stream) -> Self {
+    fn from_stream(mut stream: Stream) -> Self {
         let mut points: Vec<Point> = stream.points.iter().map(|p| p.0).collect();
         for s in &stream.strokes {
             for center in [s.a, s.b] {
                 points.extend(shape::regular_polygon(center, s.radius * 2.0, 64));
             }
         }
-        Aperture { hull: shape::hull(points), stream, circle: None, is_block: false }
+        let hull = shape::hull(points);
+        if !stream.points.is_empty() && hull.len() > 2 {
+            let [low, high] = bounds(&hull);
+            let (w, h) = (high[0] - low[0], high[1] - low[1]);
+            let (x, y) = ((low[0] + high[0]) / 2.0, (low[1] + high[1]) / 2.0);
+            let (a, b) = if w > h { ([low[0], y], [high[0], y]) } else { ([x, low[1]], [x, high[1]]) };
+            stream.hairline(a, b, w.min(h));
+        }
+        Aperture { hull, stream, circle: None, is_block: false }
     }
     pub fn block(stream: Stream) -> Self {
         Aperture { stream, is_block: true, ..Default::default() }
@@ -79,11 +88,22 @@ impl Aperture {
         }
         (values.len() > 1).then(|| Self::from_stream(stream))
     }
+    /// The width of the lines it draws, or None when they are not around its center.
+    pub fn width(&self) -> Option<f64> {
+        let [low, high] = bounds(&self.hull);
+        (low[0] <= 0.0 && low[1] <= 0.0 && high[0] >= 0.0 && high[1] >= 0.0).then(|| (high[0] - low[0]).min(high[1] - low[1]))
+    }
     /// The area that the aperture covers on its way from a to b.
     pub fn sweep(&self, a: Point, b: Point, t: &Transform) -> Contour {
         let corners = self.hull.iter().map(|&p| t.apply(p));
         shape::hull(corners.flat_map(|p| [[p[0] + a[0], p[1] + a[1]], [p[0] + b[0], p[1] + b[1]]]).collect())
     }
+}
+
+fn bounds(points: &[Point]) -> [Point; 2] {
+    points.iter().fold([[f64::INFINITY; 2], [f64::NEG_INFINITY; 2]], |[low, high], p| {
+        [[low[0].min(p[0]), low[1].min(p[1])], [high[0].max(p[0]), high[1].max(p[1])]]
+    })
 }
 
 #[derive(Clone, Debug, Default)]
@@ -125,11 +145,15 @@ impl Macro {
     }
 
     /// Returns the aperture, and whether all of the macro was understood.
-    pub fn build(&self, parameters: &[f64], unit: f64) -> (Aperture, bool) {
+    pub fn build(&self, parameters: &[f64], unit: f64, clock: &Clock) -> (Aperture, bool) {
         let mut variables: Vec<f64> = parameters.to_vec();
         let mut parts: Vec<(bool, Part)> = vec![];
         let mut ok = true;
-        for text in &self.body {
+        for (i, text) in self.body.iter().enumerate() {
+            if i % 256 == 255 && clock.stop() {
+                ok = false;
+                break;
+            }
             let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
             if text.is_empty() || text.starts_with('0') {
                 continue; // a comment
@@ -167,6 +191,10 @@ impl Macro {
                 let mut group = first.contours();
                 while let Some((_, next)) = parts.next_if(|p| p.0 == dark) {
                     group.extend(next.contours());
+                }
+                if clock.stop() {
+                    ok = false;
+                    break;
                 }
                 match combine(&whole, &group, !dark) {
                     Some(result) => whole = result,

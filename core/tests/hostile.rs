@@ -111,6 +111,38 @@ fn bombs() {
     assert!(start.elapsed() < Duration::from_secs(60));
 }
 
+/// Small files that kept version 1.0.0 busy for minutes, or that took gigabytes.
+#[test]
+fn small_files_with_much_work() {
+    let quick = |name: &str, data: &[u8], note: &str| {
+        let start = Instant::now();
+        let options = LoadOptions { max_time: Duration::from_secs(4), ..LoadOptions::default() };
+        let loaded = load_bytes(data, "x", &options);
+        if let Ok(m) = &loaded {
+            valid(m);
+            raster::render(m, 512, 512, false);
+        }
+        let said = loaded.map_or_else(|e| e.to_string(), |m| m.note);
+        assert!(said.contains(note), "{name}: {said}");
+        assert!(start.elapsed() < Duration::from_secs(15), "{name}: {:?}", start.elapsed());
+    };
+    let mut random = Random(5);
+    let mut points = |n: usize| (0..n).map(|_| format!("X{}Y{}D01*", random.next(100_000_000), random.next(100_000_000))).collect::<String>();
+    // One large area, a million times
+    let area = "G36*X0Y0D02*X100000000D01*Y100000000D01*X0Y0D01*G37*";
+    quick("areas", gerber(&format!("%SRX1000Y1000I0J0*%{area}%SR*%")).as_bytes(), "very detailed");
+    quick("discs", gerber(&format!("%ADD12C,200*%D12*{}", "X0Y0D03*%LPC*%X1Y0D03*%LPD*%".repeat(100_000))).as_bytes(), "very detailed");
+    quick("tangle", gerber(&format!("G36*X0Y0D02*{}G37*", points(20_000))).as_bytes(), "only their edge");
+    // Much work for apertures that paint nothing, in one block of commands
+    let lines = "1,0,0.5,3,0,0*".repeat(3000);
+    let empty = "ADD20Q*".repeat(20_000);
+    quick("macros", gerber(&format!("%AMQ*{lines}%%{empty}%D10*X0Y0D03*")).as_bytes(), "");
+    let turns = "1,1,1,3,0,0*1,0,0.5,3,0,0*".repeat(9_000);
+    quick("holes", gerber(&format!("%AMQ*{turns}%%ADD20Q*%D20*X0Y0D03*D10*X0Y0D03*")).as_bytes(), "");
+    quick("stars", format!("%FSLAX36Y36*%%{}", "*".repeat(20_000_000)).as_bytes(), "empty");
+    quick("one line", format!("M48\nMETRIC\nT1C1\n%\nT1\n{}\nM30\n", "X1Y1".repeat(5_000_000)).as_bytes(), "");
+}
+
 #[test]
 fn stops_in_time() {
     let text = gerber(&format!("D10*{}", "X0Y0D02*X1000Y1000D01*".repeat(200_000)));
